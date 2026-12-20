@@ -155,3 +155,43 @@ test('a reconnected user receives events on the new server', { timeout: 5000 }, 
     assert.deepEqual(next.received.map(event => event.name), ['after-reconnect']);
     assert.deepEqual(client.received, []);
 });
+
+test('RabbitMQ delivers to both servers and restores event subscriptions on explicit reconnect', {
+    skip: !process.env.AMQP_TEST_PORT, timeout: 15000
+}, async t => {
+    const { TransportAmqp } = require('@ts-core/backend');
+    const prefix = 'socket-test.' + process.pid + '.' + Date.now();
+    async function connectBus() {
+        const bus = new TransportAmqp(logger, {
+            amqpProtocol: 'amqp', amqpHost: '127.0.0.1', amqpPort: Number(process.env.AMQP_TEST_PORT),
+            amqpUserName: 'guest', amqpPassword: 'guest', amqpVhost: '/', amqpQueuePrefix: prefix,
+            isExitApplicationOnDisconnect: false, reconnectMaxAttempts: 1
+        });
+        t.after(() => bus.destroy());
+        await bus.connect();
+        return bus;
+    }
+    const first = await connectBus();
+    const second = await connectBus();
+    const a = await server(t, first);
+    const b = await server(t, second);
+    const owner = [await a.connect(7), await b.connect(7)];
+    const other = await b.connect(8);
+    await a.gateway.addClientToRoom(owner[0].id, 'task');
+    await b.gateway.addClientToRoom(owner[1].id, 'task');
+    async function send(node, options) {
+        const event = new TransportEvent('progress', { percent: 42 });
+        const ready = owner.map(client => once(client, TRANSPORT_SOCKET_EVENT));
+        node.socket.dispatch(event, options);
+        const received = await Promise.all(ready);
+        for (const [item] of received) assert.equal(item.uid, event.uid);
+    }
+    await send(a, { room: ['task', 'user7'] });
+    second.disconnect();
+    await second.connect();
+    await send(b, { userId: 7 });
+    await send(a, { room: 'task' });
+    await Promise.all([a.flush(), b.flush()]);
+    assert.deepEqual(owner.map(client => client.received.length), [3, 3]);
+    assert.deepEqual(other.received, []);
+});

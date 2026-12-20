@@ -99,6 +99,8 @@ node_modules/.bin/tsc -p tsconfig.cjs.json --outDir dist/cjs
 NODE_PATH="$PWD/node_modules/.socket-tests/node_modules" node --test test/socket-dispatch.test.cjs
 ```
 
+Для дополнительной проверки на отдельном локальном RabbitMQ добавьте к тестовым зависимостям `@ts-core/backend@4.0.0` и задайте `AMQP_TEST_PORT`. Проверка использует адрес 127.0.0.1, стандартную тестовую учётную запись и уникальный префикс очередей. Она проверяет доставку после явного вызова `connect()`. Используйте временный брокер, поскольку транспорт создаёт обменники.
+
 ### Подписка на события через RxJS
 
 ```typescript
