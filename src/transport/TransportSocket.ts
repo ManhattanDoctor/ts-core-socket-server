@@ -1,10 +1,12 @@
 import * as _ from 'lodash';
-import { ExtendedError, ILogger, ITransportCommand, ITransportCommandAsync, ITransportEvent, ITransportSettings } from '@ts-core/common';
+import { ExtendedError, ILogger, ITransportCommand, ITransportCommandAsync, ITransportEvent, ITransport } from '@ts-core/common';
 import { takeUntil } from 'rxjs';
 import { TransportSocketImpl, ITransportSocketCommandOptions, TRANSPORT_SOCKET_COMMAND_RESPONSE_METHOD, TRANSPORT_SOCKET_COMMAND_REQUEST_METHOD, ITransportSocketEventOptions, ITransportSocketCommandRequest, TRANSPORT_SOCKET_EVENT, ITransportSocketRequestPayload } from '@ts-core/socket-common';
+import { ITransportSocketSettings } from './ITransportSocketSettings';
+import { ITransportSocketDispatch, TransportSocketDispatchEvent } from './TransportSocketDispatchEvent';
 import { TransportSocketServer } from './TransportSocketServer';
 
-export class TransportSocket<S extends TransportSocketServer = TransportSocketServer> extends TransportSocketImpl {
+export class TransportSocket<S extends TransportSocketServer = TransportSocketServer, T extends ITransport = ITransport> extends TransportSocketImpl<ITransportSocketSettings<T>> {
     // --------------------------------------------------------------------------
     //
     //  Properties
@@ -19,13 +21,19 @@ export class TransportSocket<S extends TransportSocketServer = TransportSocketSe
     //
     // --------------------------------------------------------------------------
 
-    constructor(logger: ILogger, settings: ITransportSettings, socket: S) {
+    constructor(logger: ILogger, settings: ITransportSocketSettings<T>, socket: S) {
         super(logger, settings);
 
         this._socket = socket;
         this.socket.evented.pipe(takeUntil(this.destroyed)).subscribe(this.requestEventReceived);
         this.socket.requested.pipe(takeUntil(this.destroyed)).subscribe(this.responseRequestReceived);
         this.socket.responsed.pipe(takeUntil(this.destroyed)).subscribe(this.requestResponseReceived);
+
+        if (!_.isNil(settings?.transport)) {
+            settings.transport.getDispatcher<TransportSocketDispatchEvent>(TransportSocketDispatchEvent.NAME)
+                .pipe(takeUntil(this.destroyed))
+                .subscribe(this.eventDispatchHandler);
+        }
     }
 
     // --------------------------------------------------------------------------
@@ -49,24 +57,53 @@ export class TransportSocket<S extends TransportSocketServer = TransportSocketSe
     }
 
     protected async eventRequestExecute<U>(event: ITransportEvent<U>, options: ITransportSocketEventOptions): Promise<void> {
+        let transport = this.settings?.transport;
+        if (_.isNil(transport)) {
+            return this.eventDispatchLocal(event, options);
+        }
+
+        if (!this.isEventTargetValid(options)) {
+            throw new ExtendedError('Invalid socket event target');
+        }
+
+        // Match the JSON seen by Socket.IO clients, including nested dates in DTOs.
+        let { uid, name, data, traceId } = event;
+        let { userId, clientId, room, isOnlyOne } = options;
+        let item: ITransportSocketDispatch<U> = {
+            namespace: this.socket.namespace.name,
+            event: { uid, name, data, traceId },
+            options: { userId, clientId, room, isOnlyOne }
+        };
+        transport.dispatch(new TransportSocketDispatchEvent<U>(JSON.parse(JSON.stringify(item))));
+    }
+
+    protected async eventDispatchLocal<U>(event: ITransportEvent<U>, options: ITransportSocketEventOptions): Promise<void> {
         let method = TRANSPORT_SOCKET_EVENT;
-        try {
-            if (!_.isNil(options.userId)) {
-                await this.socket.emitToUser(method, event, options.userId, options.isOnlyOne);
-            }
-            else if (!_.isNil(options.clientId)) {
-                await this.socket.emitToClient(method, event, options.clientId);
-            }
-            else if (!_.isNil(options.room)) {
-                await this.socket.emitToRoom(method, event, options.room);
-            }
-            else {
-                await this.socket.emit(method, event);
-            }
+        if (!_.isNil(options.userId)) {
+            await this.socket.emitToUser(method, event, options.userId, options.isOnlyOne);
         }
-        catch (error) {
-            this.eventRequestErrorCatch(event, options, error);
+        else if (!_.isNil(options.clientId)) {
+            await this.socket.emitToClient(method, event, options.clientId);
         }
+        else if (!_.isNil(options.room)) {
+            await this.socket.emitToRoom(method, event, options.room);
+        }
+        else {
+            await this.socket.emit(method, event);
+        }
+    }
+
+    protected isEventTargetValid(options: ITransportSocketEventOptions): boolean {
+        if (!_.isPlainObject(options)) return false;
+        let { userId, clientId, room } = options;
+        if (!_.isUndefined(userId)) return _.isFinite(userId) || (_.isString(userId) && !_.isEmpty(userId));
+        if (!_.isUndefined(clientId)) return _.isString(clientId) && !_.isEmpty(clientId);
+        if (!_.isUndefined(room)) {
+            let rooms = _.castArray(room);
+            return !_.isEmpty(rooms) && _.every(rooms, item => _.isString(item) && !_.isEmpty(item));
+        }
+        // Only an explicit empty target may broadcast to the entire namespace.
+        return _.every(_.keys(options), key => _.isUndefined(options[key]));
     }
 
     protected async commandRequestExecute<U>(command: ITransportCommand<U>, options: ITransportSocketCommandOptions, isNeedReply: boolean): Promise<void> {
@@ -111,6 +148,29 @@ export class TransportSocket<S extends TransportSocketServer = TransportSocketSe
         command['clientId'] = options.clientId;
         return super.commandResponseRequestDispatch(command, options, isNeedReply);
     }
+
+    // --------------------------------------------------------------------------
+    //
+    //  Event Handlers
+    //
+    // --------------------------------------------------------------------------
+
+    protected eventDispatchHandler = async (item: TransportSocketDispatchEvent): Promise<void> => {
+        if (_.isNil(this.socket?.namespace) || item.data?.namespace !== this.socket.namespace.name) {
+            return;
+        }
+        let { event, options } = item.data;
+        if (!_.isString(event?.name) || !_.isString(event.uid) || !this.isEventTargetValid(options)) {
+            this.warn('Invalid socket dispatch event');
+            return;
+        }
+        try {
+            await this.eventDispatchLocal(event, options);
+        }
+        catch (error) {
+            this.eventRequestErrorCatch(event, options, error);
+        }
+    };
 
     // --------------------------------------------------------------------------
     //

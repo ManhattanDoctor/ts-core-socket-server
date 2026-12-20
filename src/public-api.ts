@@ -7,3 +7,5 @@ export * from './transport/TransportSocketCommandHandler';
 export * from './transport/TransportSocketCommandAsyncHandler';
 // 
 export * from './transport/handler/TransportSocketRoomHandler';
+export * from './transport/ITransportSocketSettings';
+export * from './transport/TransportSocketDispatchEvent';
