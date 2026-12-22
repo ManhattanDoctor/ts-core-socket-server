@@ -3,6 +3,7 @@ import { TransportSocketRoomCommand, ITransportSocketRoomDto, TransportSocketUse
 import { TransportSocketCommandAsyncHandler } from "../TransportSocketCommandAsyncHandler";
 import { TransportSocket } from "../TransportSocket";
 import { ISocketUser } from "../../SocketServer";
+import * as _ from 'lodash';
 
 export class TransportSocketRoomHandler extends TransportSocketCommandAsyncHandler<ITransportSocketRoomDto, string, TransportSocketRoomCommand> {
     // --------------------------------------------------------------------------
@@ -36,13 +37,24 @@ export class TransportSocketRoomHandler extends TransportSocketCommandAsyncHandl
     public async execute(params: ITransportSocketRoomDto, user: ISocketUser<TransportSocketUserId>): Promise<string> {
         let { clientId } = user;
         let { name, action } = params;
-        await this.check(name, user, params.action);
+        let rooms = _.castArray(name);
+
+        if (_.isEmpty(rooms) || !_.every(rooms, room => typeof room === 'string')) {
+            throw new ExtendedError('Invalid room name');
+        }
+
+        for (let room of rooms) {
+            await this.check(room, user, action);
+        }
 
         switch (action) {
             case TransportSocketRoomAction.ADD:
                 return this.transport.socket.addClientToRoom(clientId, name);
             case TransportSocketRoomAction.REMOVE:
-                return this.transport.socket.removeClientFromRoom(clientId, name);
+                for (let room of rooms) {
+                    await this.transport.socket.removeClientFromRoom(clientId, room);
+                }
+                return rooms[0];
             default:
                 throw new UnreachableStatementError(action);
         }
